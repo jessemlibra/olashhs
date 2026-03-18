@@ -1,0 +1,412 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>OLAS · Compositional Group Explorer</title>
+<script src="https://cdn.jsdelivr.net/npm/prop-types@15.8.1/prop-types.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/react@18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/react-dom@18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/recharts@2.8.0/umd/Recharts.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js"></script>
+<link href="https://fonts.googleapis.com/css2?family=DM+Mono:ital,wght@0,300;0,400;0,500;1,300&family=Syne:wght@700;800&display=swap" rel="stylesheet">
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #060D1A; color: #E2E8F0; font-family: 'DM Mono', 'Fira Code', monospace; }
+  select { appearance: none; -webkit-appearance: none; }
+  select option { background: #1E293B; }
+  ::-webkit-scrollbar { width: 4px; height: 4px; }
+  ::-webkit-scrollbar-track { background: #0F172A; }
+  ::-webkit-scrollbar-thumb { background: #334155; border-radius: 2px; }
+  .drop-zone:hover { border-color: #2DD4BF !important; background: #0a2320 !important; }
+  .flag-row { animation: fadeIn 0.3s ease; }
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+  .sel {
+    background: #1E293B; border: 1px solid #334155; border-radius: 6px;
+    color: #E2E8F0; padding: 6px 10px; font-size: 13px;
+    font-family: 'DM Mono', monospace; cursor: pointer; outline: none; width: 100%;
+  }
+  .sel:focus { border-color: #2DD4BF; }
+  .sel-group { color: #2DD4BF; border-color: #2DD4BF44; }
+  label.flt {
+    font-size: 10px; letter-spacing: 0.1em; color: #64748B;
+    text-transform: uppercase; display: block; margin-bottom: 4px;
+  }
+  .filter-wrap { display: flex; flex-direction: column; min-width: 110px; flex: 1; }
+  .filters {
+    display: flex; flex-wrap: wrap; gap: 14px; margin-bottom: 24px;
+    padding: 18px 22px; background: #0F172A;
+    border: 1px solid #1E293B; border-radius: 12px; align-items: flex-end;
+  }
+  .card {
+    background: #0A1628; border: 1px solid #1E293B;
+    border-radius: 12px; padding: 22px 24px; margin-bottom: 18px;
+  }
+  .badge {
+    border-radius: 4px; padding: 2px 8px; font-size: 11px;
+    display: inline-block; margin-left: 8px;
+  }
+  .badge-warn { background: #F59E0B22; color: #F59E0B; border: 1px solid #F59E0B44; }
+  .badge-ok   { background: #10B98122; color: #10B981; border: 1px solid #10B98144; }
+  .flag-grid {
+    display: grid; grid-template-columns: 80px 120px 120px;
+    gap: 6px 20px; margin-top: 10px;
+  }
+  .flag-grid .hdr { font-size: 10px; color: #475569; }
+  .flag-grid .yr  { font-size: 12px; color: #E2E8F0; }
+  .flag-grid .sm  { font-size: 12px; color: #F59E0B; }
+  .flag-grid .dv  { font-size: 12px; color: #EF4444; }
+  h1 {
+    font-family: 'Syne', sans-serif; font-size: 30px; font-weight: 800;
+    letter-spacing: -0.02em;
+    background: linear-gradient(135deg, #E2E8F0 0%, #64748B 100%);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+    background-clip: text;
+  }
+  .subtitle { color: #475569; font-size: 12px; margin-top: 6px; max-width: 560px; line-height: 1.6; }
+  .eyebrow { font-size: 11px; letter-spacing: 0.2em; color: #2DD4BF; margin-bottom: 8px; text-transform: uppercase; }
+  .reset-btn {
+    background: transparent; border: 1px solid #334155; color: #64748B;
+    padding: 6px 14px; border-radius: 6px; cursor: pointer; font-size: 12px;
+    font-family: 'DM Mono', monospace; white-space: nowrap;
+  }
+  .reset-btn:hover { border-color: #64748B; color: #94A3B8; }
+  .no-data { color: #475569; padding: 60px 0; text-align: center; font-size: 13px; }
+  .meta { font-size: 11px; color: #475569; margin-bottom: 14px; letter-spacing: 0.04em; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script>
+const { useState, useCallback, useMemo } = window.React;
+const {
+  LineChart, Line, XAxis, YAxis, CartesianGrid,
+  Tooltip, Legend, ReferenceLine, ResponsiveContainer
+} = window.Recharts;
+
+const GROUP_DEFS = {
+  "Group 1: Primary Water Sources": [
+    "aguafred_ch","aguafpublico_ch","aguafembotellada_ch","aguafpozoprot_ch",
+    "aguaflluvia_ch","aguafcamion_ch","aguafotramej_ch","aguafsuperficial_ch",
+    "aguafotranm_ch","aguafdesconocido_ch"
+  ],
+  "Group 2: Sanitation Types": [
+    "sanred_ch","sanseptic_ch","sanotramejorado_ch","sanotranm_ch",
+    "sanambiente_ch","sinsan_ch","sandesconocido_ch"
+  ],
+  "Group 3: Water Improvement Status": [
+    "aguafmejorada_ch","aguafnomejorada_ch","aguafdesconocido_ch"
+  ],
+  "Group 4: San Improvement Status": [
+    "sanmejorado_ch","sannomejorado_ch","sinsan_ch","sandesconocido_ch"
+  ],
+  "Group 5: Drinking Water Classification": [
+    "aguafredcon_ch","aguafpublicocon_ch","aguafembotcon_ch","aguafpozoprotcon_ch",
+    "aguaflluviacon_ch","aguafcamioncon_ch","aguafotramejcon_ch",
+    "aguafsupercon_ch","aguafotranmcon_ch","aguafconnulo_ch","aguafdesconcon_ch"
+  ],
+  "Group 6: Drinking Water Sources": [
+    "aguafmejoradacon_ch","aguafnmcon_ch","aguafconnulo_ch","aguafdesconcon_ch"
+  ],
+};
+
+const PALETTE = [
+  "#2DD4BF","#F59E0B","#EF4444","#8B5CF6","#3B82F6","#10B981",
+  "#F97316","#EC4899","#06B6D4","#84CC16","#6366F1","#FB7185"
+];
+
+const fmt = v => v != null ? (v * 100).toFixed(2) + "%" : "—";
+const fmtShort = v => v != null ? (v * 100).toFixed(1) + "%" : "—";
+
+function CustomTooltip({ active, payload, label }) {
+  if (!active || !payload || !payload.length) return null;
+  const total = payload.reduce((s, p) => s + (p.value || 0), 0);
+  const dev = Math.abs(total - 1);
+  return window.React.createElement('div', {
+    style: {
+      background: "#0F172A", border: "1px solid #334155",
+      borderRadius: 8, padding: "10px 14px", fontSize: 12, minWidth: 220
+    }
+  },
+    window.React.createElement('div', { style: { color: "#94A3B8", marginBottom: 8, fontWeight: 600 } }, label),
+    payload.map((p, i) =>
+      window.React.createElement('div', { key: i, style: { color: p.color, marginBottom: 3, display: "flex", justifyContent: "space-between", gap: 16 } },
+        window.React.createElement('span', { style: { opacity: 0.8, maxWidth: 180, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, p.name),
+        window.React.createElement('span', null,
+          window.React.createElement('strong', null, fmtShort(p.value)),
+          p.payload[p.name + "_status"] && window.React.createElement('span', {
+            style: { marginLeft: 6, fontSize: 10, opacity: 0.5, fontStyle: "italic" }
+          }, p.payload[p.name + "_status"])
+        )
+      )
+    ),
+    window.React.createElement('div', {
+      style: {
+        marginTop: 8, paddingTop: 8, borderTop: "1px solid #1E293B",
+        display: "flex", justifyContent: "space-between",
+        color: dev > 0.01 ? "#F59E0B" : "#10B981", fontSize: 12
+      }
+    },
+      window.React.createElement('span', null, "Σ"),
+      window.React.createElement('strong', null,
+        fmtShort(total),
+        dev > 0.01 ? " ⚠" : " ✓"
+      )
+    )
+  );
+}
+
+function SumTooltip({ active, payload, label }) {
+  if (!active || !payload || !payload.length) return null;
+  const v = payload[0]?.value;
+  const dev = v != null ? (v - 1) * 100 : 0;
+  return window.React.createElement('div', {
+    style: {
+      background: "#0F172A", border: "1px solid #334155",
+      borderRadius: 8, padding: "8px 12px", fontSize: 12
+    }
+  },
+    window.React.createElement('div', { style: { color: "#94A3B8", marginBottom: 4 } }, label),
+    window.React.createElement('div', { style: { color: Math.abs(dev) > 1 ? "#EF4444" : "#10B981" } },
+      "Σ = ", window.React.createElement('strong', null, fmtShort(v)),
+      " (", dev >= 0 ? "+" : "", dev.toFixed(2), "pp)"
+    )
+  );
+}
+
+function FilterSelect({ label, value, onChange, opts }) {
+  return window.React.createElement('div', { className: "filter-wrap" },
+    window.React.createElement('label', { className: "flt" }, label),
+    window.React.createElement('select', {
+      className: "sel", value, onChange: e => onChange(e.target.value)
+    }, opts.map(o => window.React.createElement('option', { key: o, value: o }, o)))
+  );
+}
+
+function App() {
+  const [data, setData]         = useState(null);
+  const [loading, setLoading]   = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const [group, setGroup]       = useState(Object.keys(GROUP_DEFS)[0]);
+  const [country, setCountry]   = useState("");
+  const [area, setArea]         = useState("Total");
+  const [quintile, setQuintile] = useState("Total");
+  const [sex, setSex]           = useState("Total");
+  const [ethnicity, setEthnicity] = useState("Total");
+
+  const handleFile = useCallback(file => {
+    if (!file) return;
+    setLoading(true);
+    Papa.parse(file, {
+      header: true, dynamicTyping: true, skipEmptyLines: true,
+      complete: ({ data: rows }) => {
+        setData(rows);
+        const REGIONS = ["LAC","Andean","Southern Cone","Central America and Mexico","Caribbean"];
+        const countries = [...new Set(rows.map(r => r.agg_region))].sort();
+        const first = countries.find(c => !REGIONS.includes(c)) || countries[0] || "";
+        setCountry(first);
+        setArea("Total"); setQuintile("Total"); setSex("Total"); setEthnicity("Total");
+        setLoading(false);
+      }
+    });
+  }, []);
+
+  const onDrop = useCallback(e => {
+    e.preventDefault(); setDragging(false);
+    handleFile(e.dataTransfer.files[0]);
+  }, [handleFile]);
+
+  const options = useMemo(() => {
+    if (!data) return {};
+    const u = k => ["Total", ...new Set(data.map(r => r[k]).filter(v => v && v !== "Total"))].sort();
+    return {
+      countries: [...new Set(data.map(r => r.agg_region))].sort(),
+      area: u("area"), quintile: u("quintile"),
+      sex: u("sex"), ethnicity: u("ethnicity"),
+    };
+  }, [data]);
+
+  const { chartData, indicators } = useMemo(() => {
+    if (!data || !country) return { chartData: [], indicators: [] };
+    const inds = GROUP_DEFS[group].filter(ind =>
+      data.some(r => r.indicator === ind && r.agg_region === country)
+    );
+    const filtered = data.filter(r =>
+      r.agg_region === country && inds.includes(r.indicator) &&
+      r.area === area && r.quintile === quintile &&
+      r.sex === sex && r.ethnicity === ethnicity &&
+      r.value_final != null
+    );
+    const years = [...new Set(filtered.map(r => r.year))].sort((a,b) => a-b);
+    const chartData = years.map(yr => {
+      const row = { year: yr };
+      inds.forEach(ind => {
+        const rec = filtered.find(r => r.year === yr && r.indicator === ind);
+        if (rec) {
+          row[ind] = rec.value_final;
+          row[ind + "_status"] = rec.status_value || rec.status_region || "";
+        }
+      });
+      row.__sum = inds.reduce((s, ind) => s + (row[ind] || 0), 0);
+      return row;
+    });
+    return { chartData, indicators: inds };
+  }, [data, country, group, area, quintile, sex, ethnicity]);
+
+  const groupSumData = chartData.map(r => ({ year: r.year, sum: r.__sum }));
+  const flaggedYears = groupSumData.filter(r => Math.abs(r.sum - 1) > 0.01);
+
+  // Custom dot for sum chart
+  const SumDot = props => {
+    const dev = Math.abs(props.payload.sum - 1);
+    if (dev > 0.01)
+      return window.React.createElement('circle', { key: props.key, cx: props.cx, cy: props.cy, r: 6, fill: "#EF4444", stroke: "#EF444455", strokeWidth: 4 });
+    return window.React.createElement('circle', { key: props.key, cx: props.cx, cy: props.cy, r: 3, fill: "#F59E0B" });
+  };
+
+  // ── Upload screen ──────────────────────────────────────────
+  if (!data) return window.React.createElement('div', { style: { minHeight: "100vh", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: 40 } },
+    window.React.createElement('div', { style: { textAlign: "center", marginBottom: 40 } },
+      window.React.createElement('div', { className: "eyebrow" }, "OLAS · Water & Sanitation"),
+      window.React.createElement('h1', null, "Compositional Group Explorer"),
+      window.React.createElement('p', { className: "subtitle", style: { margin: "10px auto 0" } },
+        "Visualise indicator values by group, country and stratum. Group sum deviations from 1.0 are flagged automatically."
+      )
+    ),
+    window.React.createElement('div', {
+      className: "drop-zone",
+      onDrop, onDragOver: e => { e.preventDefault(); setDragging(true); },
+      onDragLeave: () => setDragging(false),
+      onClick: () => document.getElementById("csv-input").click(),
+      style: {
+        border: `2px dashed ${dragging ? "#2DD4BF" : "#334155"}`,
+        borderRadius: 14, padding: "56px 60px", textAlign: "center",
+        background: dragging ? "#0a2320" : "#0F172A",
+        transition: "all 0.2s", cursor: "pointer", maxWidth: 480, width: "100%"
+      }
+    },
+      window.React.createElement('input', { id: "csv-input", type: "file", accept: ".csv", onChange: e => handleFile(e.target.files[0]), style: { display: "none" } }),
+      window.React.createElement('div', { style: { fontSize: 36, marginBottom: 14, opacity: 0.6 } }, "⬆"),
+      window.React.createElement('div', { style: { color: loading ? "#2DD4BF" : "#94A3B8", fontSize: 14, marginBottom: 8 } },
+        loading ? "Parsing CSV…" : "Drop olas_final CSV here, or click to browse"
+      ),
+      window.React.createElement('div', { style: { color: "#475569", fontSize: 11, lineHeight: 1.7 } },
+        "Expects: agg_region · indicator · year · value_final", window.React.createElement('br'),
+        "Optional: status_value · area · quintile · sex · ethnicity"
+      )
+    )
+  );
+
+  // ── Main explorer ──────────────────────────────────────────
+  return window.React.createElement('div', { style: { minHeight: "100vh", padding: "32px 40px", maxWidth: 1200, margin: "0 auto" } },
+    // Header
+    window.React.createElement('div', { style: { marginBottom: 28, display: "flex", alignItems: "flex-start", justifyContent: "space-between", flexWrap: "wrap", gap: 12 } },
+      window.React.createElement('div', null,
+        window.React.createElement('div', { className: "eyebrow" }, "OLAS · Water & Sanitation"),
+        window.React.createElement('h1', null, "Compositional Group Explorer")
+      ),
+      window.React.createElement('button', { className: "reset-btn", onClick: () => setData(null) }, "↩ Load new file")
+    ),
+
+    // Filters
+    window.React.createElement('div', { className: "filters" },
+      window.React.createElement('div', { className: "filter-wrap", style: { minWidth: 260, flex: 3 } },
+        window.React.createElement('label', { className: "flt" }, "Compositional Group"),
+        window.React.createElement('select', {
+          className: "sel sel-group", value: group, onChange: e => setGroup(e.target.value)
+        }, Object.keys(GROUP_DEFS).map(g => window.React.createElement('option', { key: g, value: g }, g)))
+      ),
+      window.React.createElement('div', { className: "filter-wrap", style: { minWidth: 130, flex: 1.5 } },
+        window.React.createElement('label', { className: "flt" }, "Country / Region"),
+        window.React.createElement('select', {
+          className: "sel", value: country, onChange: e => setCountry(e.target.value)
+        }, (options.countries || []).map(c => window.React.createElement('option', { key: c, value: c }, c)))
+      ),
+      window.React.createElement(FilterSelect, { label: "Area",      value: area,      onChange: setArea,      opts: options.area      || ["Total"] }),
+      window.React.createElement(FilterSelect, { label: "Quintile",  value: quintile,  onChange: setQuintile,  opts: options.quintile  || ["Total"] }),
+      window.React.createElement(FilterSelect, { label: "Sex",       value: sex,       onChange: setSex,       opts: options.sex       || ["Total"] }),
+      window.React.createElement(FilterSelect, { label: "Ethnicity", value: ethnicity, onChange: setEthnicity, opts: options.ethnicity || ["Total"] })
+    ),
+
+    chartData.length === 0
+      ? window.React.createElement('div', { className: "no-data" }, "No data for this combination of filters.")
+      : window.React.createElement('div', null,
+
+          // Indicator chart
+          window.React.createElement('div', { className: "card" },
+            window.React.createElement('div', { className: "meta" },
+              [country, area, quintile, ethnicity, sex].join(" · ")
+            ),
+            window.React.createElement(ResponsiveContainer, { width: "100%", height: 360 },
+              window.React.createElement(LineChart, { data: chartData, margin: { top: 4, right: 20, bottom: 4, left: 0 } },
+                window.React.createElement(CartesianGrid, { strokeDasharray: "3 3", stroke: "#1E293B" }),
+                window.React.createElement(XAxis, { dataKey: "year", tick: { fill: "#64748B", fontSize: 11 }, axisLine: { stroke: "#1E293B" }, tickLine: false }),
+                window.React.createElement(YAxis, { tickFormatter: v => (v * 100).toFixed(0) + "%", tick: { fill: "#64748B", fontSize: 11 }, axisLine: false, tickLine: false, domain: [0, "auto"] }),
+                window.React.createElement(Tooltip, { content: window.React.createElement(CustomTooltip) }),
+                window.React.createElement(Legend, { wrapperStyle: { fontSize: 11, paddingTop: 12 }, formatter: v => window.React.createElement('span', { style: { color: "#94A3B8" } }, v) }),
+                window.React.createElement(ReferenceLine, { y: 1, stroke: "#2DD4BF22", strokeDasharray: "4 4" }),
+                indicators.map((ind, i) =>
+                  window.React.createElement(Line, {
+                    key: ind, type: "monotone", dataKey: ind,
+                    stroke: PALETTE[i % PALETTE.length], strokeWidth: 2,
+                    dot: { r: 3, fill: PALETTE[i % PALETTE.length] },
+                    activeDot: { r: 5 }, connectNulls: false
+                  })
+                )
+              )
+            )
+          ),
+
+          // Group sum chart
+          window.React.createElement('div', { className: "card", style: { borderColor: flaggedYears.length > 0 ? "#F59E0B33" : "#1E293B" } },
+            window.React.createElement('div', { style: { display: "flex", alignItems: "center", marginBottom: 16, flexWrap: "wrap", gap: 8 } },
+              window.React.createElement('span', { style: { fontSize: 12, color: "#94A3B8" } }, "Group sum Σ over time"),
+              flaggedYears.length > 0
+                ? window.React.createElement('span', { className: "badge badge-warn" },
+                    "⚠ " + flaggedYears.length + " year" + (flaggedYears.length > 1 ? "s" : "") + " deviate >1pp from 1.0"
+                  )
+                : window.React.createElement('span', { className: "badge badge-ok" }, "✓ All sums within tolerance")
+            ),
+            window.React.createElement(ResponsiveContainer, { width: "100%", height: 130 },
+              window.React.createElement(LineChart, { data: groupSumData, margin: { top: 4, right: 20, bottom: 4, left: 0 } },
+                window.React.createElement(CartesianGrid, { strokeDasharray: "3 3", stroke: "#1E293B" }),
+                window.React.createElement(XAxis, { dataKey: "year", tick: { fill: "#64748B", fontSize: 11 }, axisLine: { stroke: "#1E293B" }, tickLine: false }),
+                window.React.createElement(YAxis, { tickFormatter: v => (v * 100).toFixed(0) + "%", tick: { fill: "#64748B", fontSize: 10 }, axisLine: false, tickLine: false, domain: [0.85, 1.15] }),
+                window.React.createElement(Tooltip, { content: window.React.createElement(SumTooltip) }),
+                window.React.createElement(ReferenceLine, { y: 1,    stroke: "#2DD4BF",   strokeDasharray: "4 4", strokeWidth: 1.5 }),
+                window.React.createElement(ReferenceLine, { y: 1.01, stroke: "#F59E0B33", strokeDasharray: "2 4" }),
+                window.React.createElement(ReferenceLine, { y: 0.99, stroke: "#F59E0B33", strokeDasharray: "2 4" }),
+                window.React.createElement(Line, {
+                  type: "monotone", dataKey: "sum",
+                  stroke: "#F59E0B", strokeWidth: 2,
+                  dot: SumDot, connectNulls: false
+                })
+              )
+            )
+          ),
+
+          // Flag table
+          flaggedYears.length > 0 && window.React.createElement('div', { className: "card", style: { borderColor: "#F59E0B33" } },
+            window.React.createElement('div', { style: { fontSize: 11, color: "#F59E0B", marginBottom: 12, letterSpacing: "0.06em" } }, "DEVIATION FLAGS"),
+            window.React.createElement('div', { className: "flag-grid" },
+              window.React.createElement('span', { className: "hdr" }, "YEAR"),
+              window.React.createElement('span', { className: "hdr" }, "GROUP SUM"),
+              window.React.createElement('span', { className: "hdr" }, "DEVIATION"),
+              flaggedYears.flatMap(r => {
+                const dev = (r.sum - 1) * 100;
+                return [
+                  window.React.createElement('span', { key: r.year+"y", className: "yr flag-row" }, r.year),
+                  window.React.createElement('span', { key: r.year+"s", className: "sm flag-row" }, fmtShort(r.sum)),
+                  window.React.createElement('span', { key: r.year+"d", className: "dv flag-row" }, (dev >= 0 ? "+" : "") + dev.toFixed(2) + "pp"),
+                ];
+              })
+            )
+          )
+        )
+  );
+}
+
+window.ReactDOM.createRoot(document.getElementById("root")).render(window.React.createElement(App));
+</script>
+</body>
+</html>

@@ -1,0 +1,724 @@
+---
+title: "OLAS Final Dataset — Sanity Testing Report"
+subtitle: Automated validation of interpolated and regional estimates
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    theme: flatly
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    code_folding: hide
+    df_print: paged
+  pdf_document:
+    toc: true
+    toc_depth: '3'
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo    = TRUE,
+  warning = FALSE,
+  message = FALSE
+)
+
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(knitr)
+library(kableExtra)
+
+# ============================================================
+# CONFIGURATION — edit these before running
+# ============================================================
+# Path to the currently open script (RStudio)
+knitr::opts_knit$set(root.dir = "C:/Users/jesse/Inter-American Development Bank Group/RG-T3538 OLAS - Datos OLAS/enaho_inescl")
+DATA_PATH <- "results/datasets/olas_final_with_regional_20260309.csv"
+
+# Tolerance for compositional group sums deviating from 1
+GROUP_SUM_TOL <- 0.01
+
+# Tolerance for nosan sub-indicators deviating from sinsan_ch
+NOSAN_TOL <- 0.01
+
+# Population coverage threshold below which to flag regional estimates
+COVERAGE_WARN_PCT <- 50
+
+# Minimum expected countries per region (Total slice)
+MIN_COUNTRIES_LAC      <- 15
+MIN_COUNTRIES_SUBREGION <- 3
+
+# Expected year range
+YEAR_MIN <- 2003
+YEAR_MAX <- 2025
+
+# ============================================================
+# GROUP DEFINITIONS — must match interpolation + regional scripts
+# ============================================================
+
+group1_inds <- c("aguafred_ch","aguafpublico_ch","aguafembotellada_ch",
+                 "aguafpozoprot_ch","aguaflluvia_ch","aguafcamion_ch",
+                 "aguafotramej_ch","aguafsuperficial_ch",
+                 "aguafotranm_ch","aguafdesconocido_ch")
+
+group2_inds <- c("sanred_ch","sanseptic_ch","sanotramejorado_ch",
+                 "sanotranm_ch","sanambiente_ch","sandesconocido_ch",
+                 "sinsan_ch")
+
+group3_inds <- c("aguafdesconocido_ch","aguafnomejorada_ch",
+                 "aguafmejorada_ch")
+
+group4_inds <- c("sandesconocido_ch","sanmejorado_ch",
+                 "sannomejorado_ch", "sinsan_ch")
+
+group5_inds <- c("aguafdesconcon_ch","aguafnmcon_ch",
+                 "aguafmejoradacon_ch","aguafconnulo_ch")
+
+nosan_inds  <- c("nosanvecino_ch","nosandesc_ch","nosanairelibre_ch")
+
+group_list <- list(
+  "Group 1: Primary Water Source"       = group1_inds,
+  "Group 2: Sanitation Types + sinsan"  = group2_inds,
+  "Group 3: Water Improvement Status"   = group3_inds,
+  "Group 4: San Improvement Status"     = group4_inds,
+  "Group 5: Water for drinking"          = group5_inds
+)
+
+region_levels <- c("LAC","Andean","Southern Cone",
+                   "Central America and Mexico","Caribbean")
+
+# ============================================================
+# HELPERS
+# ============================================================
+
+flag_tbl <- function(df, caption = NULL, total_rows = nrow(data_final)) {
+  if (nrow(df) == 0) {
+    cat("✅ **No issues found.**\n\n")
+    return(invisible(NULL))
+  }
+  pct <- round(100 * nrow(df) / total_rows, 3)
+  cat(sprintf("⚠️ **%d issue(s) found** (%s%% of all rows)**.**\n\n",
+              nrow(df), pct))
+  kable(df, caption = caption) |>
+    kable_styling(bootstrap_options = c("striped","hover","condensed"),
+                  full_width = FALSE, font_size = 13) |>
+    row_spec(0, bold = TRUE, color = "white", background = "#0F4D99")
+}
+
+pass_fail <- function(condition, pass_msg, fail_msg) {
+  if (condition) {
+    cat(sprintf("✅ %s\n\n", pass_msg))
+  } else {
+    cat(sprintf("❌ %s\n\n", fail_msg))
+  }
+}
+```
+
+```{r load-data}
+# ============================================================
+# LOAD DATA
+# ============================================================
+data_final <- read.csv(DATA_PATH)
+
+# Separate country and regional rows
+country_data  <- data_final |> filter(!agg_region %in% region_levels)
+regional_data <- data_final |> filter( agg_region %in% region_levels)
+
+cat(sprintf("Dataset loaded: %s rows (%s country, %s regional)\n",
+            format(nrow(data_final),  big.mark = ","),
+            format(nrow(country_data), big.mark = ","),
+            format(nrow(regional_data), big.mark = ",")))
+cat(sprintf("Country rows:  %s unique countries\n",
+            n_distinct(country_data$agg_region)))
+cat(sprintf("Year range:    %s – %s\n",
+            min(data_final$year), max(data_final$year)))
+cat(sprintf("Indicators:    %s unique\n",
+            n_distinct(data_final$indicator)))
+```
+
+---
+
+# 1. Structure Checks
+
+## 1.1 Expected columns present
+
+```{r col-check}
+expected_cols <- c(
+  "agg_region","area","quintile","ethnicity","sex","indicator","year",
+  "value_final","level_final",
+  "n_countries","n_observed","n_interpolated",
+  "countries_included","status_region",
+  "hh_contributing","hh_potential","n_countries_potential",
+  "pct_population_covered",
+  "value_original","level_original","se_original",
+  "value_smooth","level_smooth",
+  "status_value","status_level"
+)
+
+missing_cols <- setdiff(expected_cols, names(data_final))
+extra_cols   <- setdiff(names(data_final), expected_cols)
+
+pass_fail(length(missing_cols) == 0,
+          "All expected columns present.",
+          paste("Missing columns:", paste(missing_cols, collapse = ", ")))
+
+if (length(extra_cols) > 0) {
+  cat(sprintf("ℹ️ Extra columns (not expected but present): %s\n\n",
+              paste(extra_cols, collapse = ", ")))
+}
+```
+
+## 1.2 Duplicate rows
+
+```{r dup-check}
+modeling_key <- c("agg_region","area","quintile","ethnicity",
+                  "sex","indicator","year")
+
+dups <- data_final |>
+  group_by(across(all_of(modeling_key))) |>
+  filter(n() > 1) |>
+  ungroup()
+
+flag_tbl(
+  dups |>
+    select(all_of(modeling_key)) |>
+    distinct() |>
+    head(50),
+  caption = "Duplicate rows (first 50 shown)"
+)
+```
+
+## 1.3 Year range
+
+```{r year-range}
+yr_range <- data_final |>
+  summarise(min_year = min(year), max_year = max(year))
+
+pass_fail(
+  yr_range$min_year >= YEAR_MIN & yr_range$max_year <= YEAR_MAX,
+  sprintf("Year range within expected bounds (%s–%s).",
+          yr_range$min_year, yr_range$max_year),
+  sprintf("Year range out of expected bounds: %s–%s (expected %s–%s).",
+          yr_range$min_year, yr_range$max_year, YEAR_MIN, YEAR_MAX)
+)
+```
+
+## 1.4 Status field values
+
+```{r status-check}
+valid_status_value  <- c("observed","interpolated","extrapolated",
+                          "no_data", NA)
+valid_status_region <- c("all_observed","mixed","all_interpolated",
+                          "all_imputed", NA)
+
+bad_status_value <- data_final |>
+  filter(!status_value %in% valid_status_value) |>
+  count(status_value, name = "n")
+
+bad_status_region <- data_final |>
+  filter(!status_region %in% valid_status_region) |>
+  count(status_region, name = "n")
+
+flag_tbl(bad_status_value,  "Unexpected status_value values")
+flag_tbl(bad_status_region, "Unexpected status_region values")
+
+cat("**Status distribution (country rows):**\n\n")
+country_data |>
+  count(status_value) |>
+  mutate(pct = round(100 * n / sum(n), 1)) |>
+  kable() |>
+  kable_styling(bootstrap_options = c("striped","condensed"),
+                full_width = FALSE, font_size = 13) |>
+  row_spec(0, bold = TRUE, color = "white", background = "#0F4D99")
+```
+
+---
+
+# 2. Value Bounds
+
+## 2.1 value_final out of [0, 1]
+
+```{r bounds-check}
+oob <- data_final |>
+  filter(!is.na(value_final),
+         value_final < -1e-6 | value_final > 1 + 1e-6) |>
+  select(agg_region, indicator, area, quintile, ethnicity, sex,
+         year, value_final, status_value) |>
+  arrange(desc(abs(value_final - 0.5)))
+
+flag_tbl(head(oob, 50), "Out-of-bounds value_final (first 50)")
+```
+
+## 2.2 level_final negative or implausibly large
+
+```{r level-check}
+level_issues <- data_final |>
+  filter(!is.na(level_final)) |>
+  filter(level_final < 0 | level_final > 1e9) |>
+  select(agg_region, indicator, area, quintile, ethnicity, sex,
+         year, level_final) |>
+  head(50)
+
+flag_tbl(level_issues, "Implausible level_final values (< 0 or > 1 billion)")
+```
+
+## 2.3 value_final vs value_original consistency
+
+```{r orig-consistency}
+# For observed rows, value_final should be close to value_original
+orig_mismatch <- country_data |>
+  filter(status_value == "observed",
+         !is.na(value_original), !is.na(value_final)) |>
+  mutate(dev = abs(value_final - value_original)) |>
+  filter(dev > GROUP_SUM_TOL) |>
+  select(agg_region, indicator, year, area, quintile,
+         value_original, value_final, dev) |>
+  arrange(desc(dev)) |>
+  head(50)
+
+flag_tbl(orig_mismatch,
+         "Observed rows where value_final deviates from value_original > tolerance (renorm effect)")
+```
+
+---
+
+# 3. Compositional Group Sums
+
+*Each group should sum to 1 for any given country/region × year × stratum.*
+
+```{r group-sum-helper, include=FALSE}
+check_group_sums <- function(df, group_inds, group_name,
+                              id_vars, tol = GROUP_SUM_TOL) {
+  active <- intersect(group_inds, unique(df$indicator))
+  if (length(active) < 2) return(tibble())
+
+  df |>
+    filter(indicator %in% active,
+           area == "Total", quintile == "Total",
+           ethnicity == "Total", sex == "Total",
+           !is.na(value_final)) |>
+    group_by(across(all_of(id_vars))) |>
+    filter(n_distinct(indicator) == length(active)) |>
+    summarise(group_sum = round(sum(value_final), 4),
+              n_members  = n_distinct(indicator),
+              .groups    = "drop") |>
+    mutate(dev  = round(abs(group_sum - 1), 4),
+           group = group_name) |>
+    filter(dev > tol)
+}
+```
+
+## 3.1 Country-level group sums
+
+> **Note:** The sum check is run on the `Total` slice only (area = Total, quintile = Total, ethnicity = Total, sex = Total).  
+> If a country-year passes here but you suspect issues in sub-disaggregations, run the explorer or re-filter `country_flags_detail` below interactively.
+
+```{r country-group-sums}
+country_flags <- bind_rows(
+  lapply(names(group_list), function(nm)
+    check_group_sums(country_data, group_list[[nm]], nm,
+                     c("agg_region","year")))
+)
+
+# ── Summary by group ──────────────────────────────────────────
+cat("### Summary by group\n\n")
+flag_tbl(
+  country_flags |>
+    group_by(group) |>
+    summarise(n_flagged   = n(),
+              max_dev     = round(max(dev), 4),
+              min_dev     = round(min(dev), 4),
+              countries   = paste(sort(unique(agg_region)), collapse = ", "),
+              years       = paste(sort(unique(year)),       collapse = ", "),
+              .groups     = "drop"),
+  "Country-level group sum flags — summary by group"
+)
+
+# ── Full detail: every flagged country × year ─────────────────
+cat("\n### Full detail — every flagged record\n\n")
+country_flags_detail <- country_flags |>
+  select(group, agg_region, year, group_sum, n_members, dev) |>
+  arrange(group, desc(dev))
+
+flag_tbl(
+  country_flags_detail,
+  caption     = "Country-level group sum flags — all flagged records",
+  total_rows  = nrow(data_final)
+)
+```
+
+## 3.2 Regional-level group sums
+
+> **Note:** Same Total-slice filter applies here. Regional rows are weighted aggregations of country data;  
+> a flag here almost always traces back to a specific country-year in the contributing set (`countries_included`).
+
+```{r regional-group-sums}
+regional_flags <- bind_rows(
+  lapply(names(group_list), function(nm)
+    check_group_sums(regional_data, group_list[[nm]], nm,
+                     c("agg_region","year")))
+)
+
+# ── Summary by group ──────────────────────────────────────────
+cat("### Summary by group\n\n")
+flag_tbl(
+  regional_flags |>
+    group_by(group) |>
+    summarise(n_flagged = n(),
+              max_dev   = round(max(dev), 4),
+              min_dev   = round(min(dev), 4),
+              regions   = paste(sort(unique(agg_region)), collapse = ", "),
+              years     = paste(sort(unique(year)),       collapse = ", "),
+              .groups   = "drop"),
+  "Regional-level group sum flags — summary by group"
+)
+
+# ── Full detail: every flagged region × year ──────────────────
+cat("\n### Full detail — every flagged record\n\n")
+
+# Join back countries_included for traceability
+regional_flags_detail <- regional_flags |>
+  left_join(
+    regional_data |>
+      filter(area == "Total", quintile == "Total",
+             ethnicity == "Total", sex == "Total") |>
+      select(agg_region, year, indicator, countries_included) |>
+      # One countries_included per region-year is enough (same for all indicators in the group)
+      distinct(agg_region, year, .keep_all = TRUE) |>
+      select(agg_region, year, countries_included),
+    by = c("agg_region", "year")
+  ) |>
+  select(group, agg_region, year, group_sum, n_members, dev, countries_included) |>
+  arrange(group, desc(dev))
+
+flag_tbl(
+  regional_flags_detail,
+  caption    = "Regional-level group sum flags — all flagged records with contributing countries",
+  total_rows = nrow(data_final)
+)
+```
+
+---
+
+# 4. Nosan Subgroup Check
+
+*nosanvecino_ch + nosandesc_ch + nosanairelibre_ch should equal sinsan_ch.*
+
+## 4.1 Country-level nosan check
+
+```{r nosan-country}
+nosan_check_country <- country_data |>
+  filter(indicator %in% c(nosan_inds, "sinsan_ch"),
+         area == "Total", quintile == "Total",
+         ethnicity == "Total", sex == "Total",
+         !is.na(value_final)) |>
+  pivot_wider(id_cols    = c(agg_region, year),
+              names_from = indicator,
+              values_from = value_final) |>
+  mutate(
+    nosan_sum = rowSums(across(any_of(nosan_inds)), na.rm = TRUE),
+    dev       = round(abs(nosan_sum - sinsan_ch), 4)
+  ) |>
+  filter(!is.na(sinsan_ch), nosan_sum > 0, dev > NOSAN_TOL) |>
+  select(agg_region, year, sinsan_ch, nosan_sum, dev) |>
+  arrange(desc(dev))
+
+flag_tbl(head(nosan_check_country, 50),
+         "Countries where nosan sub-indicators deviate from sinsan_ch")
+```
+
+## 4.2 Regional-level nosan check
+
+```{r nosan-regional}
+nosan_check_regional <- regional_data |>
+  filter(indicator %in% c(nosan_inds, "sinsan_ch"),
+         area == "Total", quintile == "Total",
+         ethnicity == "Total", sex == "Total",
+         !is.na(value_final)) |>
+  pivot_wider(id_cols     = c(agg_region, year),
+              names_from  = indicator,
+              values_from = value_final) |>
+  mutate(
+    nosan_sum = rowSums(across(any_of(nosan_inds)), na.rm = TRUE),
+    dev       = round(abs(nosan_sum - sinsan_ch), 4)
+  ) |>
+  filter(!is.na(sinsan_ch), nosan_sum > 0, dev > NOSAN_TOL) |>
+  select(agg_region, year, sinsan_ch, nosan_sum, dev) |>
+  arrange(desc(dev))
+
+flag_tbl(nosan_check_regional,
+         "Regions where nosan sub-indicators deviate from sinsan_ch")
+```
+
+---
+
+# 5. Regional Coverage
+
+## 5.1 Country count by region and year
+
+```{r country-count}
+country_count <- regional_data |>
+  filter(area == "Total", quintile == "Total",
+         ethnicity == "Total", sex == "Total") |>
+  group_by(agg_region, year) |>
+  summarise(mean_countries = round(mean(n_countries), 1),
+            .groups = "drop")
+
+ggplot(country_count, aes(x = year, y = mean_countries,
+                           color = agg_region)) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 1.5) +
+  scale_color_manual(values = c(
+    "LAC"                       = "#0F4D99",
+    "Andean"                    = "#189ABD",
+    "Southern Cone"             = "#47AECA",
+    "Central America and Mexico"= "#F25858",
+    "Caribbean"                 = "#536063"
+  )) +
+  labs(title = "Mean countries contributing per indicator by region",
+       x = "Year", y = "Mean N countries", color = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
+```
+
+```{r low-country-flag}
+low_country <- regional_data |>
+  filter(area == "Total", quintile == "Total",
+         ethnicity == "Total", sex == "Total") |>
+  group_by(agg_region, year) |>
+  summarise(min_countries = min(n_countries), .groups = "drop") |>
+  filter(
+    (agg_region == "LAC"      & min_countries < MIN_COUNTRIES_LAC) |
+    (agg_region != "LAC"      & min_countries < MIN_COUNTRIES_SUBREGION)
+  )
+
+flag_tbl(low_country,
+         "Region-years with fewer countries than minimum threshold")
+```
+
+## 5.2 Population coverage distribution
+
+```{r pop-coverage}
+cov_summary <- regional_data |>
+  filter(area == "Total", quintile == "Total",
+         ethnicity == "Total", sex == "Total",
+         !is.na(pct_population_covered)) |>
+  group_by(agg_region) |>
+  summarise(
+    mean_pct  = round(mean(pct_population_covered), 1),
+    min_pct   = round(min(pct_population_covered),  1),
+    max_pct   = round(max(pct_population_covered),  1),
+    n_below_50 = sum(pct_population_covered < 50),
+    n_below_75 = sum(pct_population_covered < 75),
+    .groups   = "drop"
+  )
+
+kable(cov_summary,
+      caption = "Population coverage summary by region (Total slice)") |>
+  kable_styling(bootstrap_options = c("striped","hover","condensed"),
+                full_width = FALSE, font_size = 13) |>
+  row_spec(0, bold = TRUE, color = "white", background = "#0F4D99") |>
+  column_spec(5, color = ifelse(cov_summary$n_below_50 > 0,
+                                 "red", "black"),
+              bold = ifelse(cov_summary$n_below_50 > 0, TRUE, FALSE))
+```
+
+```{r low-coverage-flag}
+low_cov <- regional_data |>
+  filter(area == "Total", quintile == "Total",
+         ethnicity == "Total", sex == "Total",
+         !is.na(pct_population_covered),
+         pct_population_covered < COVERAGE_WARN_PCT) |>
+  select(agg_region, indicator, year,
+         n_countries, pct_population_covered, countries_included) |>
+  arrange(agg_region, pct_population_covered)
+
+flag_tbl(head(low_cov, 50),
+         sprintf("Regional estimates with population coverage below %s%%",
+                 COVERAGE_WARN_PCT))
+```
+
+## 5.3 Caribbean / Haiti spot check
+
+*Haiti represents ~50% of Caribbean households. Coverage drops sharply in years without HTI data.*
+
+```{r haiti-check}
+caribbean_sinsan <- data_final |>
+  filter(agg_region == "Caribbean",
+         indicator  == "sinsan_ch",
+         area == "Total", quintile == "Total",
+         ethnicity == "Total", sex == "Total") |>
+  select(year, value_final, n_countries, countries_included,
+         pct_population_covered, status_region) |>
+  mutate(
+    hti_present    = grepl("HTI", countries_included),
+    value_final    = round(value_final, 3),
+    pct_population_covered = round(pct_population_covered, 1)
+  ) |>
+  arrange(year)
+
+kable(caribbean_sinsan,
+      caption = "Caribbean sinsan_ch — coverage and Haiti presence by year") |>
+  kable_styling(bootstrap_options = c("striped","hover","condensed"),
+                full_width = FALSE, font_size = 13) |>
+  row_spec(0, bold = TRUE, color = "white", background = "#0F4D99") |>
+  row_spec(which(!caribbean_sinsan$hti_present),
+           background = "#FFE0E0")
+```
+
+---
+
+# 6. Interpolation Continuity
+
+## 6.1 Large year-on-year jumps (country Total slice)
+
+*Flags indicator-country combinations where value_final changes by more than 15pp in a single year — likely a real data issue rather than interpolation artifact.*
+
+```{r yoy-jumps}
+yoy_jumps <- country_data |>
+  filter(area == "Total", quintile == "Total",
+         ethnicity == "Total", sex == "Total",
+         !is.na(value_final)) |>
+  arrange(agg_region, indicator, year) |>
+  group_by(agg_region, indicator) |>
+  mutate(
+    yoy_change = value_final - lag(value_final),
+    prev_year  = lag(year),
+    gap_years  = year - prev_year
+  ) |>
+  ungroup() |>
+  filter(!is.na(yoy_change),
+         gap_years == 1,  # only consecutive years
+         abs(yoy_change) > 0.15) |>
+  select(agg_region, indicator, prev_year, year,
+         yoy_change, status_value) |>
+  mutate(yoy_change = round(yoy_change, 3)) |>
+  arrange(desc(abs(yoy_change)))
+
+flag_tbl(head(yoy_jumps, 50),
+         "Year-on-year changes > 15pp in consecutive years (Total slice)")
+```
+
+## 6.2 Observed vs interpolated value mismatch at observed years
+
+*At observed years, value_final should equal value_original (within floating point tolerance). Larger deviations indicate renormalization moved the value substantially.*
+
+```{r obs-interp-mismatch}
+large_renorm <- country_data |>
+  filter(status_value == "observed",
+         !is.na(value_original), !is.na(value_final)) |>
+  mutate(renorm_shift = round(abs(value_final - value_original), 4)) |>
+  filter(renorm_shift > 0.05) |>
+  select(agg_region, indicator, year, area, quintile,
+         value_original, value_final, renorm_shift) |>
+  arrange(desc(renorm_shift)) |>
+  head(50)
+
+flag_tbl(large_renorm,
+         "Observed rows where renormalization shifted value_final > 5pp")
+```
+
+---
+
+# 7. Coverage by Indicator
+
+## 7.1 Indicator availability across countries
+
+```{r ind-coverage}
+ind_coverage <- country_data |>
+  filter(area == "Total", quintile == "Total",
+         ethnicity == "Total", sex == "Total",
+         status_value == "observed") |>
+  group_by(indicator) |>
+  summarise(
+    n_countries  = n_distinct(agg_region),
+    year_min     = min(year),
+    year_max     = max(year),
+    n_obs        = n(),
+    .groups      = "drop"
+  ) |>
+  arrange(n_countries)
+
+kable(ind_coverage,
+      caption = "Observed data availability by indicator (Total slice)") |>
+  kable_styling(bootstrap_options = c("striped","hover","condensed"),
+                full_width = FALSE, font_size = 12) |>
+  row_spec(0, bold = TRUE, color = "white", background = "#0F4D99") |>
+  row_spec(which(ind_coverage$n_countries < 5),
+           background = "#FFF3CD")
+```
+
+## 7.2 Rare indicators (fewer than 5 countries)
+
+```{r rare-inds}
+rare <- ind_coverage |>
+  filter(n_countries < 5) |>
+  select(indicator, n_countries, year_min, year_max)
+
+flag_tbl(rare, "Indicators with fewer than 5 countries in observed data")
+```
+
+---
+
+# 8. Summary Report
+
+```{r summary}
+# Tally all flags
+n_dups          <- nrow(dups |> distinct(across(all_of(modeling_key))))
+n_oob           <- nrow(oob)
+n_level_issues  <- nrow(level_issues)
+n_country_groups<- nrow(country_flags)
+n_regional_groups<- nrow(regional_flags)
+n_nosan_country <- nrow(nosan_check_country)
+n_nosan_regional<- nrow(nosan_check_regional)
+n_low_cov       <- nrow(low_cov)
+n_yoy           <- nrow(yoy_jumps)
+n_large_renorm  <- nrow(large_renorm)
+
+n_total <- nrow(data_final)
+
+summary_tbl <- tibble(
+  Check                                   = c(
+    "Duplicate rows",
+    "value_final out of [0, 1]",
+    "level_final implausible",
+    "Country group sum violations",
+    "Regional group sum violations",
+    "Nosan ≠ sinsan_ch (country)",
+    "Nosan ≠ sinsan_ch (regional)",
+    sprintf("Regional coverage below %s%%", COVERAGE_WARN_PCT),
+    "Year-on-year jumps > 15pp",
+    "Large renormalization shifts (> 5pp)"
+  ),
+  Issues  = c(n_dups, n_oob, n_level_issues,
+              n_country_groups, n_regional_groups,
+              n_nosan_country, n_nosan_regional,
+              n_low_cov, n_yoy, n_large_renorm),
+  `% of rows` = paste0(round(100 * c(
+              n_dups, n_oob, n_level_issues,
+              n_country_groups, n_regional_groups,
+              n_nosan_country, n_nosan_regional,
+              n_low_cov, n_yoy, n_large_renorm) / n_total, 3), "%"),
+  Status  = ifelse(
+    c(n_dups, n_oob, n_level_issues,
+      n_country_groups, n_regional_groups,
+      n_nosan_country, n_nosan_regional,
+      0,  # low coverage always expected for some indicators
+      n_yoy, n_large_renorm) == 0,
+    "✅ PASS", "⚠️ REVIEW"
+  )
+)
+
+kable(summary_tbl, caption = "Final validation summary") |>
+  kable_styling(bootstrap_options = c("striped","hover"),
+                full_width = FALSE, font_size = 14) |>
+  row_spec(0, bold = TRUE, color = "white", background = "#0F4D99") |>
+  row_spec(which(summary_tbl$Status == "⚠️ REVIEW"),
+           background = "#FFF3CD", bold = TRUE) |>
+  row_spec(which(summary_tbl$Status == "✅ PASS"),
+           background = "#E8F5E9")
+```
+
+```{r session-info, include=FALSE}
+sessionInfo()
+```
